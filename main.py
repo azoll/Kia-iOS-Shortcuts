@@ -3,9 +3,12 @@
 import hmac
 import os
 from functools import wraps
+from pathlib import Path
+import re
+from secrets import token_urlsafe
 from threading import RLock
 
-from flask import Flask, jsonify, request
+from flask import Flask, jsonify, make_response, render_template_string, request
 from hyundai_kia_connect_api import ClimateRequestOptions, VehicleManager
 from hyundai_kia_connect_api.exceptions import (
     AuthenticationError, AuthenticationOTPRequired, ConsentRequiredError,
@@ -14,6 +17,7 @@ from werkzeug.exceptions import BadRequest, UnsupportedMediaType
 
 from natural_language import CommandParseError, parse_command
 from kia_session import SessionConfigurationError, load_remembered_session
+from kia_recovery import CloudSessionStore, RecoveryError, SmsRecovery
 
 
 PRESETS = {
@@ -113,12 +117,18 @@ def climate_options(payload):
     )
 
 
-def create_app(environ=None, manager_factory=VehicleManager):
+def create_app(environ=None, manager_factory=VehicleManager, session_store=None):
     """Build the app without signing in or sending a vehicle command."""
     settings = dict(os.environ if environ is None else environ)
     app = Flask(__name__)
     manager = None
     command_lock = RLock()
+    project = settings.get("KIA_SESSION_PROJECT", "")
+    origin = settings.get("KIA_RECOVERY_ORIGIN", "")
+    recovery = None
+    if (re.fullmatch(r"[a-z][a-z0-9-]{4,28}[a-z0-9]", project)
+            and re.fullmatch(r"https://[a-z0-9.-]+\.run\.app", origin)):
+        recovery = SmsRecovery(origin, session_store or CloudSessionStore(project))
 
     def authenticated(fn):
         @wraps(fn)
@@ -149,8 +159,9 @@ def create_app(environ=None, manager_factory=VehicleManager):
                 return jsonify(error="Configure the required service settings first.",
                                error_code="service_configuration_missing"), 503
             except AuthenticationOTPRequired:
-                return jsonify(error="Kia requires a verification code to sign in.",
-                               error_code="kia_otp_required"), 503
+                message = "Kia requires a verification code to sign in."
+                details = {"error": message, "error_code": "kia_otp_required", "message": message}
+                return jsonify(details), 503, {"Cache-Control": "no-store"}
             except ConsentRequiredError:
                 return jsonify(error="Kia account consent requires attention.",
                                error_code="kia_consent_required"), 503
@@ -165,27 +176,79 @@ def create_app(environ=None, manager_factory=VehicleManager):
                 return jsonify(error="Kia could not process the request. Completion is unknown."), 502
         return wrapped
 
-    def get_manager():
-        nonlocal manager
+    def require_settings():
         if any(not settings.get(key) for key in REQUIRED_SETTINGS):
             raise ServiceConfigurationError()
+
+    def make_manager(restored=None):
+        client = manager_factory(
+            region=3, brand=1, username=settings["KIA_USERNAME"],
+            password=settings["KIA_PASSWORD"], pin=settings["KIA_PIN"],
+            **({"token": restored} if restored is not None else {}),
+        )
+        if restored is not None:
+            client.api.device_id = restored.device_id
+        return client
+
+    def get_manager():
+        nonlocal manager
+        require_settings()
         if manager is None:
             restored = None
-            if settings.get("KIA_SESSION"):
-                restored = load_remembered_session(settings["KIA_SESSION"],
-                    settings["KIA_USERNAME"], settings["KIA_PASSWORD"], settings["KIA_PIN"])
-            manager = manager_factory(
-                region=3,
-                brand=1,
-                username=settings["KIA_USERNAME"],
-                password=settings["KIA_PASSWORD"],
-                pin=settings["KIA_PIN"],
-                **({"token": restored} if restored is not None else {}),
-            )
-            if restored is not None:
-                manager.api.device_id = restored.device_id
+            raw = recovery.store.load() if recovery else None
+            raw = raw or settings.get("KIA_SESSION")
+            if raw:
+                restored = load_remembered_session(raw, settings["KIA_USERNAME"],
+                    settings["KIA_PASSWORD"], settings["KIA_PIN"])
+            manager = make_manager(restored)
         manager.check_and_refresh_token()
         return manager
+
+    @app.get("/kia-recovery")
+    def recovery_page():
+        if not recovery:
+            return "", 404
+        nonce = token_urlsafe(24)
+        template = Path(__file__).with_name("kia_recovery.html").read_text(encoding="utf-8")
+        response = make_response(render_template_string(template, nonce=nonce))
+        response.headers.update({
+            "Cache-Control": "no-store",
+            "Referrer-Policy": "no-referrer",
+            "Content-Security-Policy": (
+                f"default-src 'none'; script-src 'nonce-{nonce}'; style-src 'unsafe-inline'; "
+                "connect-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'"
+            ),
+        })
+        return response
+
+    @app.post("/kia-recovery/<step>")
+    def recovery_operation(step):
+        nonlocal manager
+        headers = {"Cache-Control": "no-store"}
+        if not recovery or step not in {"send", "verify"}:
+            return "", 404
+        request.max_content_length = 1024
+        payload = request.get_json(silent=True)
+        fields = {"ticket"} if step == "send" else {"ticket", "code"}
+        if not isinstance(payload, dict) or set(payload) != fields:
+            return jsonify(message="Invalid sign-in request."), 400, headers
+        try:
+            with command_lock:
+                require_settings()
+                if step == "send":
+                    candidate = recovery.start(payload["ticket"], make_manager)
+                else:
+                    candidate = recovery.verify(payload["ticket"], payload["code"])
+                if candidate is not None:
+                    manager = candidate
+                    return jsonify(status="authenticated",
+                        message="Kia is connected again. You can repeat your Siri command."), 200, headers
+                return jsonify(status="code_requested",
+                    message="Enter the Kia code from Messages when it arrives."), 200, headers
+        except RecoveryError as error:
+            return jsonify(message=str(error)), error.status, headers
+        except Exception:
+            return jsonify(message="Kia sign-in could not finish. Try again."), 502, headers
 
     def selected_vehicle(client):
         vehicle_id = settings.get("VEHICLE_ID")
@@ -260,7 +323,14 @@ def create_app(environ=None, manager_factory=VehicleManager):
     @authenticated
     def execute_command():
         plan = interpreted_command()
-        client = get_manager()
+        try:
+            client = get_manager()
+        except AuthenticationOTPRequired:
+            if not recovery:
+                raise
+            message = "Kia requires a verification code to sign in."
+            return jsonify(error=message, error_code="kia_otp_required", message=message,
+                           recovery_url=recovery.link()), 503, {"Cache-Control": "no-store"}
         vehicle_id = selected_vehicle(client)
         if plan["action"] == "start_climate":
             result = client.start_climate(vehicle_id, climate_options(plan["parameters"]))

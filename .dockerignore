@@ -5,3 +5,5 @@
 !natural_language.py
 !kia_session.py
 !gunicorn.conf.py
+!kia_recovery.py
+!kia_recovery.html

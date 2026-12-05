@@ -55,11 +55,26 @@ while IFS= read -r name; do
 done <<< "$secret_names"
 secret_refs="$(IFS=,; echo "${refs[*]}")"
 
+recovery_flags=()
+if [[ "${KIA_ENABLE_SMS_RECOVERY:-0}" == 1 ]]; then
+  origin="$(gcloud run services describe "$service" --project="$project" --region="$region" \
+    --format='value(status.url)')"
+  if [[ ! "$origin" =~ ^https://[a-z0-9.-]+\.run\.app$ ]]; then
+    echo "SMS recovery requires an existing Cloud Run service URL." >&2
+    exit 1
+  fi
+  if [[ ! ",$secret_refs," =~ ,KIA_SESSION=kia-session:[0-9]+, ]]; then
+    echo "Enroll a Kia session before enabling SMS recovery." >&2
+    exit 1
+  fi
+  recovery_flags=(--update-env-vars="KIA_SESSION_PROJECT=$project,KIA_RECOVERY_ORIGIN=$origin")
+fi
+
 gcloud run deploy "$service" --project="$project" --region="$region" \
   --source="$repo_root" --build-service-account="$builder" \
   --service-account="$runtime" --cpu=1 --memory=512Mi \
   --concurrency=1 --min=0 --max=1 --cpu-throttling --timeout=180 \
-  --no-allow-unauthenticated --set-secrets="$secret_refs"
+  --no-allow-unauthenticated --set-secrets="$secret_refs" "${recovery_flags[@]}"
 
 gcloud run services describe "$service" --project="$project" --region="$region" \
   --format='value(status.url)'
