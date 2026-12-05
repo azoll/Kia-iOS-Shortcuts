@@ -108,3 +108,37 @@ If the username or password may have been entered incorrectly, run `python3 scri
 For private HTTP verification from your own Cloud Shell, run `python3 scripts/check-cloud-run.py PROJECT_ID`. It reads the deployed bridge token's pinned secret version without printing it and uses separate Google and bridge authentication headers. It checks health, rejection without the bridge token, and parsing without Kia initialization. Add `--kia-login` to attempt Kia login once and list vehicle names/models/years if successful. These routes never actuate the vehicle. A failed login prints only a safe diagnostic category: missing configuration, required verification code, required account consent, or other authentication failure. It does not print upstream response details, tokens, passwords, or PINs.
 
 The test workflow builds the Docker image and checks its HTTP health, authentication, and parser without Kia credentials. The Dockerfile uses an explicit runtime-file list and runs as a non-root user. These checks do not verify Google IAM, Cloud Build, Secret Manager integration, cold-start latency, or actual vehicle behavior. A successful Google deployment and live testing must be recorded separately.
+
+### Recover from Tell Sirius by SMS
+
+An existing deployment with an enrolled session can enable iPhone recovery.
+Grant the Cloud Run runtime account permission to append versions of the existing
+session secret. Its existing secret-level accessor permission also permits reading
+the newest version. Cloud Run uses the same credentials and invocation settings
+as the existing Shortcut.
+
+```bash
+gcloud secrets add-iam-policy-binding kia-session --project="$KIA_CLOUD_PROJECT" \
+  --member="serviceAccount:kia-siri-runtime@${KIA_CLOUD_PROJECT}.iam.gserviceaccount.com" \
+  --role=roles/secretmanager.secretVersionAdder
+KIA_ENABLE_SMS_RECOVERY=1 bash scripts/deploy-cloud-run.sh "$KIA_CLOUD_PROJECT" us-central1
+python3 scripts/check-cloud-run.py "$KIA_CLOUD_PROJECT" --kia-login
+```
+
+In Tell Sirius, place **Get Dictionary Value** after the existing command request
+and set its key to `recovery_url`. Add **If Dictionary Value has any value**.
+Inside the If branch, use **Open URLs** with that Dictionary Value. Move the
+existing **Show** action into Otherwise and keep its input set to the original
+command response.
+
+When Kia requires verification before executing a command, the bridge returns a
+short-lived sign-in link. On the iPhone, open it, tap **Text me a code**, and
+enter the code from Messages. Kia must offer SMS for the account. The page only
+renews the session. Run the original vehicle command again after it confirms
+that Kia is connected. The recovery link and verification state expire after
+five minutes and are lost if the Cloud Run instance restarts. Run Tell Sirius
+again to get a fresh link. The Cloud Shell enrollment remains available.
+
+To disable iPhone recovery, remove the `KIA_SESSION_PROJECT` and
+`KIA_RECOVERY_ORIGIN` Cloud Run environment variables and remove the
+`secretVersionAdder` binding from the runtime account on `kia-session`.

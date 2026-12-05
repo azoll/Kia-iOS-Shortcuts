@@ -188,3 +188,106 @@ def test_deployed_password_bytes_are_not_stripped(enrollment, monkeypatch):
     assert credentials["KIA_PASSWORD"] == "  PRIVATE_PASSWORD  "
     assert credentials["KIA_PIN"] == "0007"
     assert all(call.kwargs["strip"] is False for call in cloud.call_args_list[1:])
+
+
+RECOVERY_SETTINGS = SETTINGS | {
+    "KIA_SESSION_PROJECT": "test-kia-project",
+    "KIA_RECOVERY_ORIGIN": "https://kia-bridge.example.run.app",
+}
+
+
+def recovery_client(has_sms=True):
+    expired = Mock()
+    expired.check_and_refresh_token.side_effect = AuthenticationOTPRequired()
+    candidate = Mock()
+    candidate.login.return_value = OTPRequest(
+        "private-request", "private-key", True, has_sms, "private-email", "private-phone",
+    )
+    candidate.token = Token(
+        username=SETTINGS["KIA_USERNAME"], device_id=DEVICE,
+        refresh_token=SESSION["refresh_token"],
+    )
+    store = Mock()
+    store.load.return_value = json.dumps(SESSION)
+    factory = Mock(side_effect=[expired, candidate])
+    client = create_app(RECOVERY_SETTINGS, factory, store).test_client()
+    return client, candidate, store
+
+
+def get_recovery_ticket(client):
+    response = client.post("/execute_command", headers=HEADERS, json={"text": "lock"})
+    assert response.status_code == 503
+    assert response.json["error_code"] == "kia_otp_required"
+    assert response.headers["Cache-Control"] == "no-store"
+    return response.json["recovery_url"].split("#")[1]
+
+
+def test_sms_recovers_session_without_replaying_command():
+    client, candidate, store = recovery_client()
+    page = client.get("/kia-recovery")
+    assert page.status_code == 200
+    assert 'autocomplete="one-time-code"' in page.text
+    assert "frame-ancestors 'none'" in page.headers["Content-Security-Policy"]
+    denied = client.post("/execute_command", json={"text": "lock"})
+    assert denied.status_code == 401 and "recovery_url" not in denied.json
+    ticket = get_recovery_ticket(client)
+    assert get_recovery_ticket(client) == ticket
+    candidate.send_otp.assert_not_called()
+    assert client.post("/kia-recovery/send", json={"ticket": "invalid"}).status_code == 403
+    for _ in range(2):
+        result = client.post("/kia-recovery/send", json={"ticket": ticket})
+        assert result.json["status"] == "code_requested"
+        assert "private-phone" not in result.text
+    candidate.send_otp.assert_called_once_with(OTP_NOTIFY_TYPE.SMS)
+    result = client.post("/kia-recovery/verify", json={"ticket": ticket, "code": "001234"})
+    assert result.json["status"] == "authenticated"
+    candidate.verify_otp_and_complete_login.assert_called_once_with("001234")
+    assert json.loads(store.save.call_args.args[0]) == SESSION
+    assert client.get("/auth_status", headers=HEADERS).status_code == 200
+    assert client.post("/kia-recovery/send", json={"ticket": ticket}).status_code == 403
+    candidate.lock.assert_not_called()
+    candidate.unlock.assert_not_called()
+    candidate.start_climate.assert_not_called()
+
+
+def test_sms_recovery_bounds_attempts_and_expires(monkeypatch):
+    from hyundai_kia_connect_api.exceptions import AuthenticationError
+
+    now = [100.0]
+    monkeypatch.setattr("kia_recovery.monotonic", lambda: now[0])
+    client, candidate, store = recovery_client()
+    ticket = get_recovery_ticket(client)
+    client.post("/kia-recovery/send", json={"ticket": ticket})
+    candidate.verify_otp_and_complete_login.side_effect = AuthenticationError("private payload")
+    for expected in (400, 400, 429):
+        result = client.post("/kia-recovery/verify", json={"ticket": ticket, "code": "000000"})
+        assert result.status_code == expected
+        assert "private payload" not in result.text
+    assert client.post("/kia-recovery/verify",
+                       json={"ticket": ticket, "code": "000000"}).status_code == 403
+    replacement = get_recovery_ticket(client)
+    assert client.post("/kia-recovery/send", json={"ticket": replacement}).status_code == 429
+    now[0] += 301
+    assert client.post("/kia-recovery/send", json={"ticket": replacement}).status_code == 403
+    store.save.assert_not_called()
+
+
+def test_sms_unavailable_does_not_fall_back_to_email():
+    client, candidate, store = recovery_client(has_sms=False)
+    result = client.post("/kia-recovery/send", json={"ticket": get_recovery_ticket(client)})
+    assert result.status_code == 409
+    candidate.send_otp.assert_not_called()
+    store.save.assert_not_called()
+
+
+def test_failed_persistence_can_retry_without_reusing_code():
+    client, candidate, store = recovery_client()
+    ticket = get_recovery_ticket(client)
+    client.post("/kia-recovery/send", json={"ticket": ticket})
+    store.save.side_effect = [OSError("private cloud response"), None]
+    body = {"ticket": ticket, "code": "001234"}
+    failed = client.post("/kia-recovery/verify", json=body)
+    assert failed.status_code == 502 and "private cloud response" not in failed.text
+    assert client.post("/kia-recovery/verify", json=body).json["status"] == "authenticated"
+    candidate.verify_otp_and_complete_login.assert_called_once_with("001234")
+    candidate.lock.assert_not_called()

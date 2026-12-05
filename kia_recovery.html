@@ -1,0 +1,69 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Reconnect Kia</title>
+<style>
+  :root { color-scheme: light dark; font: 17px system-ui, sans-serif; }
+  main { max-width: 26rem; margin: 3rem auto; padding: 0 1rem; }
+  button, input { font: inherit; padding: .7rem .85rem; margin: .5rem 0; }
+  label { display: block; }
+</style>
+<main>
+  <h1>Reconnect Kia</h1>
+  <p id="status" role="status">Kia can send a code to the phone number on your account.</p>
+  <button id="send" type="button" disabled>Text me a code</button>
+  <form id="verify" hidden>
+    <label for="code">Kia verification code</label>
+    <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code"
+           pattern="[0-9]{4,12}" maxlength="12" required>
+    <button type="submit">Verify</button>
+  </form>
+</main>
+<script nonce="{{ nonce }}">
+  const ticket = location.hash.slice(1);
+  history.replaceState(null, "", location.pathname);
+  const send = document.querySelector("#send");
+  const form = document.querySelector("#verify");
+  const code = document.querySelector("#code");
+  const status = document.querySelector("#status");
+  send.disabled = !ticket;
+  if (!ticket) status.textContent = "Run Tell Sirius to open a fresh sign-in link.";
+
+  async function post(step, payload = {}) {
+    try {
+      const response = await fetch("/kia-recovery/" + step, {
+        method: "POST", headers: {"Content-Type": "application/json"},
+        body: JSON.stringify({ticket, ...payload}),
+      });
+      const result = await response.json();
+      status.textContent = result.message || "Kia sign-in could not finish.";
+      return result.status;
+    } catch {
+      status.textContent = "Could not reach the Kia bridge. Try again.";
+    }
+  }
+
+  send.addEventListener("click", async () => {
+    send.disabled = true;
+    const result = await post("send");
+    if (result === "code_requested") {
+      send.hidden = true;
+      form.hidden = false;
+    } else if (result === "authenticated") {
+      send.hidden = true;
+    } else {
+      send.disabled = false;
+    }
+  });
+
+  form.addEventListener("submit", async event => {
+    event.preventDefault();
+    const submit = form.querySelector("button");
+    submit.disabled = true;
+    if (await post("verify", {code: code.value}) === "authenticated") form.hidden = true;
+    code.value = "";
+    submit.disabled = false;
+  });
+</script>
+</html>
