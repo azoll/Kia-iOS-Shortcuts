@@ -8,3 +8,4 @@
 !gunicorn.conf.py
 !kia_recovery.py
 !kia_recovery.html
+!siri.py
