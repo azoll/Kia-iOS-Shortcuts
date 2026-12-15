@@ -1,5 +1,6 @@
 """Authenticated Siri command bridge for a U.S. Kia Connect account."""
 
+from datetime import UTC, datetime
 import hmac
 import os
 from functools import wraps
@@ -15,6 +16,7 @@ from hyundai_kia_connect_api.exceptions import (
 )
 from werkzeug.exceptions import BadRequest, UnsupportedMediaType
 
+from siri import confirmation, question, report
 from natural_language import CommandParseError, parse_command
 from kia_session import SessionConfigurationError, load_remembered_session
 from kia_recovery import CloudSessionStore, RecoveryError, SmsRecovery
@@ -225,20 +227,20 @@ def create_app(environ=None, manager_factory=VehicleManager, session_store=None)
     def recovery_operation(step):
         nonlocal manager
         headers = {"Cache-Control": "no-store"}
-        if not recovery or step not in {"send", "verify"}:
+        if not recovery or step not in {"send", "resend", "verify"}:
             return "", 404
         request.max_content_length = 1024
         payload = request.get_json(silent=True)
-        fields = {"ticket"} if step == "send" else {"ticket", "code"}
+        fields = {"ticket"} if step != "verify" else {"ticket", "code"}
         if not isinstance(payload, dict) or set(payload) != fields:
             return jsonify(message="Invalid sign-in request."), 400, headers
         try:
             with command_lock:
                 require_settings()
-                if step == "send":
-                    candidate = recovery.start(payload["ticket"], make_manager)
+                if step != "verify":
+                    candidate = recovery.start(payload["ticket"], make_manager, step == "resend")
                 else:
-                    candidate = recovery.verify(payload["ticket"], payload["code"])
+                    candidate = recovery.verify(payload["ticket"], payload["code"], make_manager)
                 if candidate is not None:
                     manager = candidate
                     return jsonify(status="authenticated",
@@ -309,6 +311,9 @@ def create_app(environ=None, manager_factory=VehicleManager, session_store=None)
         payload = request.get_json()
         if not isinstance(payload, dict) or set(payload) != {"text"}:
             raise InputError("Send a JSON object containing only text.")
+        topic = question(payload["text"])
+        if topic:
+            return {"action": "vehicle_status", "parameters": {"topic": topic}}
         plan = parse_command(payload["text"])
         if plan["action"] == "start_climate":
             plan["parameters"] = climate_settings(plan["parameters"])
@@ -319,6 +324,24 @@ def create_app(environ=None, manager_factory=VehicleManager, session_store=None)
     def preview_command():
         return jsonify(status="preview", interpreted=interpreted_command())
 
+    @app.after_request
+    def shortcut_response(response):
+        if request.path != "/siri" or not response.is_json:
+            return response
+        data = response.get_json()
+        message = data.get("message") or data.get("error") or "Check the Kia Access app."
+        if response.status_code == 401:
+            message = "Tell Sirius needs an updated bridge token."
+        elif response.status_code == 400:
+            message = "I didn't understand that Kia request. Try one command or status question."
+        elif data.get("recovery_url"):
+            message = "Kia needs you to sign in. Tap Text me a code on the recovery page."
+        response.set_data(app.json.dumps({"message": message,
+            "open_url": data.get("recovery_url") or data.get("open_url", "")}))
+        response.headers["Cache-Control"] = "no-store"
+        return response
+
+    @app.post("/siri")
     @app.post("/execute_command")
     @authenticated
     def execute_command():
@@ -330,8 +353,12 @@ def create_app(environ=None, manager_factory=VehicleManager, session_store=None)
                 raise
             message = "Kia requires a verification code to sign in."
             return jsonify(error=message, error_code="kia_otp_required", message=message,
-                           recovery_url=recovery.link()), 503, {"Cache-Control": "no-store"}
+                           recovery_url=recovery.link(make_manager)), 503, {"Cache-Control": "no-store"}
         vehicle_id = selected_vehicle(client)
+        if plan["action"] == "vehicle_status":
+            client.update_vehicle_with_cached_state(vehicle_id)
+            return jsonify(report(client.vehicles[vehicle_id], plan["parameters"]["topic"])), 200, {"Cache-Control": "no-store"}
+        sent_at = datetime.now(UTC)
         if plan["action"] == "start_climate":
             result = client.start_climate(vehicle_id, climate_options(plan["parameters"]))
         else:
@@ -340,7 +367,9 @@ def create_app(environ=None, manager_factory=VehicleManager, session_store=None)
             result = methods[plan["action"]](vehicle_id)
         response, status = submitted(plan["action"], result)
         if status == 202:
-            return jsonify(response.get_json() | {"interpreted": plan}), status
+            details = response.get_json() | {"interpreted": plan}
+            details.update(confirmation(client, vehicle_id, plan["action"], result, sent_at))
+            return jsonify(details), 202 if details["status"] == "submitted" else 200
         return response, status
 
     @app.post("/start_climate")
