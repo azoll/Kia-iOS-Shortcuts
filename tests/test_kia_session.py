@@ -254,7 +254,7 @@ def test_sms_recovery_bounds_attempts_and_expires(monkeypatch):
     from hyundai_kia_connect_api.exceptions import AuthenticationError
 
     now = [100.0]
-    monkeypatch.setattr("kia_recovery.monotonic", lambda: now[0])
+    monkeypatch.setattr("kia_recovery.time", lambda: now[0])
     client, candidate, store = recovery_client()
     ticket = get_recovery_ticket(client)
     client.post("/kia-recovery/send", json={"ticket": ticket})
@@ -291,3 +291,50 @@ def test_failed_persistence_can_retry_without_reusing_code():
     assert client.post("/kia-recovery/verify", json=body).json["status"] == "authenticated"
     candidate.verify_otp_and_complete_login.assert_called_once_with("001234")
     candidate.lock.assert_not_called()
+
+
+def test_restart_during_sms_and_retry_budget(monkeypatch):
+    from kia_recovery import CloudSessionStore, SmsRecovery
+    from hyundai_kia_connect_api.exceptions import AuthenticationError
+
+    class Store(CloudSessionStore):
+        def __init__(self):
+            self.record = SESSION
+
+        def read_record(self):
+            return self.record
+
+        def save(self, value):
+            self.record = json.loads(value)
+
+    store = Store()
+    now = [1000]
+    monkeypatch.setattr("kia_recovery.time", lambda: now[0])
+    origin = RECOVERY_SETTINGS["KIA_RECOVERY_ORIGIN"]
+    client = Mock()
+    client.api.device_id = DEVICE
+    client.otp_request = OTPRequest("id", "key", False, True, None, None)
+    client.login.return_value = client.otp_request
+    flow = SmsRecovery(origin, store)
+    ticket = flow.link(lambda: client).split("#")[1]
+    flow.start(ticket, lambda: client)
+    assert json.loads(store.load()) == SESSION
+    now[0] += 61
+    restored = Mock()
+    restored.token = Token(username=SESSION["username"], device_id=DEVICE,
+                           refresh_token="renewed")
+    flow = SmsRecovery(origin, store)
+    flow.start(ticket, lambda: restored, resend=True)
+    restored.send_otp.assert_called_once_with(OTP_NOTIFY_TYPE.SMS)
+    assert restored.api.device_id == DEVICE and restored.otp_request.otp_key == "key"
+    restored.verify_otp_and_complete_login.side_effect = [AuthenticationError(), None]
+    from kia_recovery import RecoveryError
+    with pytest.raises(RecoveryError):
+        flow.verify(ticket, "001234")
+    assert store.record["recovery"]["attempts"] == 1
+    assert "001234" not in json.dumps(store.record)
+    SmsRecovery(origin, store).verify(ticket, "001235", lambda: restored)
+    assert store.record["refresh_token"] == "renewed"
+    assert "recovery" not in store.record
+    with pytest.raises(RecoveryError):
+        SmsRecovery(origin, store).verify(ticket, "001235", lambda: restored)

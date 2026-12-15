@@ -225,20 +225,20 @@ def create_app(environ=None, manager_factory=VehicleManager, session_store=None)
     def recovery_operation(step):
         nonlocal manager
         headers = {"Cache-Control": "no-store"}
-        if not recovery or step not in {"send", "verify"}:
+        if not recovery or step not in {"send", "resend", "verify"}:
             return "", 404
         request.max_content_length = 1024
         payload = request.get_json(silent=True)
-        fields = {"ticket"} if step == "send" else {"ticket", "code"}
+        fields = {"ticket"} if step != "verify" else {"ticket", "code"}
         if not isinstance(payload, dict) or set(payload) != fields:
             return jsonify(message="Invalid sign-in request."), 400, headers
         try:
             with command_lock:
                 require_settings()
-                if step == "send":
-                    candidate = recovery.start(payload["ticket"], make_manager)
+                if step != "verify":
+                    candidate = recovery.start(payload["ticket"], make_manager, step == "resend")
                 else:
-                    candidate = recovery.verify(payload["ticket"], payload["code"])
+                    candidate = recovery.verify(payload["ticket"], payload["code"], make_manager)
                 if candidate is not None:
                     manager = candidate
                     return jsonify(status="authenticated",
@@ -330,7 +330,7 @@ def create_app(environ=None, manager_factory=VehicleManager, session_store=None)
                 raise
             message = "Kia requires a verification code to sign in."
             return jsonify(error=message, error_code="kia_otp_required", message=message,
-                           recovery_url=recovery.link()), 503, {"Cache-Control": "no-store"}
+                           recovery_url=recovery.link(make_manager)), 503, {"Cache-Control": "no-store"}
         vehicle_id = selected_vehicle(client)
         if plan["action"] == "start_climate":
             result = client.start_climate(vehicle_id, climate_options(plan["parameters"]))

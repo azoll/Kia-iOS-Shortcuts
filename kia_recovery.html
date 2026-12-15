@@ -18,6 +18,7 @@
     <input id="code" type="text" inputmode="numeric" autocomplete="one-time-code"
            pattern="[0-9]{4,12}" maxlength="12" required>
     <button type="submit">Verify</button>
+    <button id="resend" type="button">Resend code</button>
   </form>
 </main>
 <script nonce="{{ nonce }}">
@@ -57,9 +58,16 @@
     }
   });
 
+  const resend = document.querySelector("#resend");
+  resend.addEventListener("click", async () => {
+    resend.disabled = true;
+    await post("resend");
+    resend.disabled = false;
+  });
+
   form.addEventListener("submit", async event => {
     event.preventDefault();
-    const submit = form.querySelector("button");
+    const submit = form.querySelector("button[type=submit]");
     submit.disabled = true;
     if (await post("verify", {code: code.value}) === "authenticated") form.hidden = true;
     code.value = "";
